@@ -10,7 +10,7 @@ CONFIG_FILE=$APP_DATA_DIR/.env
 APP_ROOT_DIR=$HOME_DIR/kindle-display
 APP_SERVER_DIR=$APP_ROOT_DIR/server
 CRON_FILE=$APP_SERVER_DIR/cron.sh
-APP_VERSION=0.5.3
+APP_VERSION=1.0.0
 
 # command info
 if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
@@ -67,30 +67,19 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
       sudo chmod 600 $configFile || exit 1
       cat > $configFile <<EOF
 # Server port
-DISPLAY_SERVER_PORT=$SERVER_PORT
+DISPLAY_SERVER_PORT=3030
 
-# Require Tor for outside API calls
-DISPLAY_FORCE_TOR=true
-
-# Bitcoin RPC credentials for getting the blockcount.
-# Omit these setting to use blockchain.info as a fallback.
-DISPLAY_BITCOIN_RPC_USER="$RPC_USER"
-DISPLAY_BITCOIN_RPC_PASS="$RPC_PASS"
+# Local Mempool instance to use for data fetching.
+# When unset, the public mempool.space is used.
+# MEMPOOL_BASE_URL="https://mempool.space"
 
 # Exchange rates to show.
-# Use identifiers supported by BTCPay/Kraken, e.g. EUR, CHF
+# Supported currencies: USD, EUR, GBP, CHF, CAD, AUD, JPY
 DISPLAY_RATE1="USD"
 DISPLAY_RATE2="EUR"
 
-# BTCPay Settings for rate fetching.
-# Generate API via Store > Access Tokens > Legacy API Keys
-# Omit these setting to use Kraken as a fallback.
-# BTCPAY_HOST="https://my.btcpayserver.com"
-# BTCPAY_API_TOKEN="myBtcPayLegacyApiKey"
-
-# Shall the fallbacks be used?
-DISPLAY_FALLBACK_BLOCK=false
-DISPLAY_FALLBACK_RATES=true
+# Display settings: plain (default), onchain, lightning, random
+DISPLAY_THEME="plain"
 EOF
       sudo mv $configFile $CONFIG_FILE
     fi
@@ -158,7 +147,7 @@ EOF
 SHELL=/bin/bash
 PATH=/bin:/usr/bin:/usr/local/bin
 # m h dom mon dow user-name command to be executed
-*/5 * * * * $USERNAME $CRON_FILE >/dev/null 2>&1" | sudo tee /etc/cron.d/kindle-display >/dev/null
+*/3 * * * * $USERNAME $CRON_FILE >/dev/null 2>&1" | sudo tee /etc/cron.d/kindle-display >/dev/null
 
     echo "OK - the KINDLE-DISPLAY script is now installed."
     echo ""
@@ -201,8 +190,8 @@ if [ "$1" = "update" ]; then
     # link config to app
     sudo -u $USERNAME ln -s $CONFIG_FILE $APP_SERVER_DIR/.env
     # generate initial data
-    echo "# run data.sh"
-    sudo -u $USERNAME $APP_SERVER_DIR/data.sh
+    echo "# run data script"
+    sudo -u $USERNAME cd $APP_SERVER_DIR && npm run data
     cd -
     sudo systemctl start kindle-display
     sudo -u $USERNAME rm -rf kindle-display-backup
