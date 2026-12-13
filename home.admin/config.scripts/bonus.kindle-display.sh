@@ -10,10 +10,10 @@ CONFIG_FILE=$APP_DATA_DIR/.env
 APP_ROOT_DIR=$HOME_DIR/kindle-display
 APP_SERVER_DIR=$APP_ROOT_DIR/server
 CRON_FILE=$APP_SERVER_DIR/cron.sh
-APP_VERSION=1.3.0
+APP_VERSION=1.4.0
 
 # pinned checksum of the released tarball; update together with APP_VERSION
-SHA256=5b7c8dedf3eeafa3781a97ffa7243d84161110eb47e3912e4e5ca4ae75202b1a
+SHA256=8e6f22f6a8728172703502cd7b1b078c4ae388c9b222347167467dbb02da4647
 
 # command info
 if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "-help" ]; then
@@ -50,19 +50,68 @@ mempoolBaseURL() {
   echo "${localMempoolURL}"
 }
 
+# detects the local Tor SOCKS address for external API calls
+# (empty when the Tor service is not running)
+torSocksProxy() {
+  if [ "$(sudo systemctl is-active tor 2>/dev/null)" = "active" ]; then
+    echo "127.0.0.1:9050"
+  fi
+}
+
 # renders the kindle-display env file
 # usage: kindleDisplayEnv <DISPLAY_RATE1> <DISPLAY_RATE2> <DISPLAY_THEME>
+# Tor settings: an existing DISPLAY_SOCKS_PROXY is kept as-is; a legacy
+# DISPLAY_FORCE_TOR=true (written by <=0.5.x) gains the local Tor SOCKS
+# address when Tor is running and keeps failing closed when it is not.
+# Fresh installs use Tor when available (and require it), otherwise direct.
 kindleDisplayEnv() {
-  local mempoolLine mempoolURL
+  local mempoolLine mempoolURL socksLine
+  local oldProxy oldForce torAddr socksProxy forceTor
   mempoolURL=$(mempoolBaseURL)
   if [ -n "${mempoolURL}" ]; then
     mempoolLine="MEMPOOL_BASE_URL=\"${mempoolURL}\""
   else
     mempoolLine="# MEMPOOL_BASE_URL=\"https://mempool.space\""
   fi
+  oldProxy=$(grep -m1 '^DISPLAY_SOCKS_PROXY=' $CONFIG_FILE 2>/dev/null | cut -d'"' -f2)
+  oldForce=$(grep -m1 '^DISPLAY_FORCE_TOR=' $CONFIG_FILE 2>/dev/null | cut -d= -f2)
+  torAddr=$(torSocksProxy)
+  if [ -n "${oldProxy}" ]; then
+    socksProxy="${oldProxy}"
+  elif [ -f "$CONFIG_FILE" ]; then
+    # upgrade: legacy Tor requirement keeps using the local Tor SOCKS proxy
+    if [ "${oldForce}" = "true" ] && [ -n "${torAddr}" ]; then
+      socksProxy="${torAddr}"
+    fi
+  else
+    # fresh install: use Tor when it is available
+    socksProxy="${torAddr}"
+  fi
+  if [ -n "${oldForce}" ]; then
+    forceTor="${oldForce}"
+  elif [ -f "$CONFIG_FILE" ]; then
+    forceTor="false"
+  elif [ -n "${torAddr}" ]; then
+    forceTor="true"
+  else
+    forceTor="false"
+  fi
+  if [ -n "${socksProxy}" ]; then
+    socksLine="DISPLAY_SOCKS_PROXY=\"${socksProxy}\""
+  else
+    socksLine="# DISPLAY_SOCKS_PROXY=\"127.0.0.1:9050\""
+  fi
   cat <<EOF
 # Server port
 DISPLAY_SERVER_PORT=$SERVER_PORT
+
+# SOCKS5 proxy (e.g. Tor) for external API calls (host:port).
+# Local services (local Mempool) are always reached directly.
+${socksLine}
+
+# When true, data updates fail instead of connecting directly when the
+# proxy above is not set.
+DISPLAY_FORCE_TOR=${forceTor}
 
 # Local Mempool instance to use for data fetching.
 # When unset, the public mempool.space is used.

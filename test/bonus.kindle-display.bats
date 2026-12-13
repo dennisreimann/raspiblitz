@@ -10,10 +10,12 @@ teardown() {
   if [ -f /usr/bin/npm.real ]; then
     sudo mv /usr/bin/npm.real /usr/bin/npm
   fi
-  if ! grep -q "^SHA256=48a54ae42d4d88cfe52834c2765379ef5ed2bfd9b41090d408e6e8118bd6e8e9" "/home/admin/config.scripts/bonus.kindle-display.sh" 2>/dev/null; then
-    sudo sed -i "s/^SHA256=.*/SHA256=48a54ae42d4d88cfe52834c2765379ef5ed2bfd9b41090d408e6e8118bd6e8e9/" /home/admin/config.scripts/bonus.kindle-display.sh
+  # undo any Tor/Mempool systemd simulations a test patched into the copy
+  sudo cp -a ../home.admin/config.scripts/bonus.kindle-display.sh /home/admin/config.scripts/bonus.kindle-display.sh
+  if ! grep -q "^SHA256=8e6f22f6a8728172703502cd7b1b078c4ae388c9b222347167467dbb02da4647" "/home/admin/config.scripts/bonus.kindle-display.sh" 2>/dev/null; then
+    sudo sed -i "s/^SHA256=.*/SHA256=8e6f22f6a8728172703502cd7b1b078c4ae388c9b222347167467dbb02da4647/" /home/admin/config.scripts/bonus.kindle-display.sh
   fi
-  sudo rm -f /home/kindledisplay/v1.1.1.tar.gz
+  sudo sh -c 'rm -f /home/kindledisplay/v*.tar.gz'
 }
 
 @test "Testbed preparation" {
@@ -97,8 +99,13 @@ teardown() {
   fi
 }
 
-@test "upgrade with existing config migrates .env" {
-  # add legacy settings that the new version must drop
+@test "upgrade keeps forced Tor without local Mempool when Tor is down" {
+  # ensure clean state, then install the current version with Tor simulated off
+  run /home/admin/config.scripts/bonus.kindle-display.sh off
+  sudo sed -i 's/is-active tor /is-active tor-sim-off /' /home/admin/config.scripts/bonus.kindle-display.sh
+  run /home/admin/config.scripts/bonus.kindle-display.sh on
+  [ "$status" -eq 0 ]
+  # a 0.5.3 fixture required Tor and carries a legacy RPC setting to drop
   sudo sh -c 'echo "DISPLAY_FORCE_TOR=true" >> /mnt/hdd/app-data/kindle-display/.env'
   sudo sh -c 'echo "DISPLAY_BITCOIN_RPC_USER=olduser" >> /mnt/hdd/app-data/kindle-display/.env'
   # fake an outdated installed version
@@ -107,21 +114,66 @@ teardown() {
   [ "$status" -eq 0 ]
   echo "$output" | grep -q "UPDATED"
   [ "$?" -eq 0 ]
-  # known values kept, legacy settings dropped
-  grep -q '^DISPLAY_RATE1="USD"' /mnt/hdd/app-data/kindle-display/.env
-  grep -q '^DISPLAY_RATE2="EUR"' /mnt/hdd/app-data/kindle-display/.env
-  grep -q '^DISPLAY_THEME="random"' /mnt/hdd/app-data/kindle-display/.env
-  if grep -q '^DISPLAY_FORCE_TOR=' /mnt/hdd/app-data/kindle-display/.env; then
-    echo "legacy DISPLAY_FORCE_TOR was not dropped"
+  # the Tor requirement survives the migration and keeps failing closed:
+  # no proxy line is written while Tor is down, so the next update run exits
+  # instead of contacting mempool.space directly; legacy RPC creds are dropped
+  grep -q '^DISPLAY_FORCE_TOR=true' /mnt/hdd/app-data/kindle-display/.env
+  if grep -q '^DISPLAY_SOCKS_PROXY=' /mnt/hdd/app-data/kindle-display/.env; then
+    echo "unexpected DISPLAY_SOCKS_PROXY without Tor"
     false
   fi
   if grep -q '^DISPLAY_BITCOIN_RPC_USER=' /mnt/hdd/app-data/kindle-display/.env; then
     echo "legacy DISPLAY_BITCOIN_RPC_USER was not dropped"
     false
   fi
+  # known values kept, migration flow intact
+  grep -q '^DISPLAY_RATE1="USD"' /mnt/hdd/app-data/kindle-display/.env
+  grep -q '^DISPLAY_RATE2="EUR"' /mnt/hdd/app-data/kindle-display/.env
+  grep -q '^DISPLAY_THEME="random"' /mnt/hdd/app-data/kindle-display/.env
   [ -f /mnt/hdd/app-data/kindle-display/.env.backup ]
   [ ! -d /home/kindledisplay/kindle-display-backup ]
   [ "$(sudo systemctl is-active kindle-display-server.service)" = "active" ]
+}
+
+@test "upgrade with local Mempool keeps required Tor" {
+  # ensure clean state, then simulate local Mempool running and Tor available
+  run /home/admin/config.scripts/bonus.kindle-display.sh off
+  echo 'mempoolExplorer=on' | sudo tee -a /mnt/hdd/app-data/raspiblitz.conf
+  sudo sed -i 's/is-active mempool/is-active multi-user.target/' /home/admin/config.scripts/bonus.kindle-display.sh
+  sudo sed -i 's/is-active tor /is-active multi-user.target /' /home/admin/config.scripts/bonus.kindle-display.sh
+  run /home/admin/config.scripts/bonus.kindle-display.sh on
+  [ "$status" -eq 0 ]
+  # fake an outdated installed version (the pre-update config already
+  # carries DISPLAY_FORCE_TOR=true from the fresh install)
+  sudo sed -i 's/"version": ".*"/"version": "0.5.3"/' /home/kindledisplay/kindle-display/server/package.json
+  run /home/admin/config.scripts/bonus.kindle-display.sh update
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -q "UPDATED"
+  [ "$?" -eq 0 ]
+  # local Mempool is detected and the Tor requirement survives the migration
+  grep -q '^MEMPOOL_BASE_URL="http://.*:4080"' /mnt/hdd/app-data/kindle-display/.env
+  grep -q '^DISPLAY_SOCKS_PROXY="127.0.0.1:9050"' /mnt/hdd/app-data/kindle-display/.env
+  grep -q '^DISPLAY_FORCE_TOR=true' /mnt/hdd/app-data/kindle-display/.env
+}
+
+@test "fresh install uses Tor when available" {
+  # ensure clean state, then install with Tor simulated active
+  run /home/admin/config.scripts/bonus.kindle-display.sh off
+  sudo sed -i 's/is-active tor /is-active multi-user.target /' /home/admin/config.scripts/bonus.kindle-display.sh
+  run /home/admin/config.scripts/bonus.kindle-display.sh on
+  [ "$status" -eq 0 ]
+  grep -q '^DISPLAY_SOCKS_PROXY="127.0.0.1:9050"' /mnt/hdd/app-data/kindle-display/.env
+  grep -q '^DISPLAY_FORCE_TOR=true' /mnt/hdd/app-data/kindle-display/.env
+}
+
+@test "fresh install without Tor stays direct" {
+  # ensure clean state, then install with Tor simulated off
+  run /home/admin/config.scripts/bonus.kindle-display.sh off
+  sudo sed -i 's/is-active tor /is-active tor-sim-off /' /home/admin/config.scripts/bonus.kindle-display.sh
+  run /home/admin/config.scripts/bonus.kindle-display.sh on
+  [ "$status" -eq 0 ]
+  grep -q '^# DISPLAY_SOCKS_PROXY="127.0.0.1:9050"' /mnt/hdd/app-data/kindle-display/.env
+  grep -q '^DISPLAY_FORCE_TOR=false' /mnt/hdd/app-data/kindle-display/.env
 }
 
 @test "uninstall removes everything" {
