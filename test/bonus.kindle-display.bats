@@ -16,6 +16,41 @@ teardown() {
     sudo sed -i "s/^SHA256=.*/SHA256=8e6f22f6a8728172703502cd7b1b078c4ae388c9b222347167467dbb02da4647/" /home/admin/config.scripts/bonus.kindle-display.sh
   fi
   sudo sh -c 'rm -f /home/kindledisplay/v*.tar.gz'
+  # the enable-failure simulation leaves a systemctl wrapper behind on abort
+  sudo rm -f /usr/local/sbin/systemctl
+}
+
+# builds a real 0.5.x-style installation: current app tree in place, legacy
+# kindle-display.service + /etc/cron.d/kindle-display, no new units,
+# package.json faked to 0.5.3
+buildLegacyFixture() {
+  run /home/admin/config.scripts/bonus.kindle-display.sh off
+  run /home/admin/config.scripts/bonus.kindle-display.sh on
+  [ "$status" -eq 0 ]
+  sudo systemctl stop kindle-display-server.service kindle-display-update.timer
+  sudo systemctl disable kindle-display-server.service kindle-display-update.timer
+  sudo rm -f /etc/systemd/system/kindle-display-server.service /etc/systemd/system/kindle-display-update.service /etc/systemd/system/kindle-display-update.timer
+  sudo systemctl daemon-reload
+  sudo sh -c 'printf "[Unit]\nDescription=Kindle Display legacy\n\n[Service]\nType=simple\nExecStart=/bin/sleep 600\n" > /etc/systemd/system/kindle-display.service'
+  sudo sh -c 'printf "*/5 * * * * kindledisplay /home/kindledisplay/kindle-display/server/cron.sh\n" > /etc/cron.d/kindle-display'
+  sudo sed -i 's/"version": ".*"/"version": "0.5.3"/' /home/kindledisplay/kindle-display/server/package.json
+}
+
+# asserts a failed update rolled back to the pre-update 0.5.x state
+assertLegacyRolledBack() {
+  # legacy service and cron entry running again
+  [ -f /etc/systemd/system/kindle-display.service ]
+  [ "$(sudo systemctl is-active kindle-display.service)" = "active" ]
+  [ -f /etc/cron.d/kindle-display ]
+  [ ! -f /etc/cron.d/kindle-display.migrated ]
+  # previous app tree and config restored, no rollback copy left behind
+  grep -q '"version": "0.5.3"' /home/kindledisplay/kindle-display/server/package.json
+  [ ! -d /home/kindledisplay/kindle-display-backup ]
+  [ ! -f /mnt/hdd/app-data/kindle-display/.env.backup ]
+  # the units this update installed are gone
+  [ ! -f /etc/systemd/system/kindle-display-server.service ]
+  [ ! -f /etc/systemd/system/kindle-display-update.service ]
+  [ ! -f /etc/systemd/system/kindle-display-update.timer ]
 }
 
 @test "Testbed preparation" {
@@ -177,19 +212,7 @@ teardown() {
 }
 
 @test "upgrade from a legacy 0.5.3 setup installs and verifies the new units" {
-  # build the 1.4.0 app tree, then downgrade the systemd setup to a real
-  # 0.5.x state: single kindle-display.service + /etc/cron.d/kindle-display,
-  # no kindle-display-server/update units at all
-  run /home/admin/config.scripts/bonus.kindle-display.sh off
-  run /home/admin/config.scripts/bonus.kindle-display.sh on
-  [ "$status" -eq 0 ]
-  sudo systemctl stop kindle-display-server.service kindle-display-update.timer
-  sudo systemctl disable kindle-display-server.service kindle-display-update.timer
-  sudo rm -f /etc/systemd/system/kindle-display-server.service /etc/systemd/system/kindle-display-update.service /etc/systemd/system/kindle-display-update.timer
-  sudo systemctl daemon-reload
-  sudo sh -c 'printf "[Unit]\nDescription=Kindle Display legacy\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n" > /etc/systemd/system/kindle-display.service'
-  sudo sh -c 'printf "*/5 * * * * kindledisplay /home/kindledisplay/kindle-display/server/cron.sh\n" > /etc/cron.d/kindle-display'
-  sudo sed -i 's/"version": ".*"/"version": "0.5.3"/' /home/kindledisplay/kindle-display/server/package.json
+  buildLegacyFixture
 
   run /home/admin/config.scripts/bonus.kindle-display.sh update
   [ "$status" -eq 0 ]
@@ -206,6 +229,51 @@ teardown() {
   [ ! -f /etc/cron.d/kindle-display ]
   [ ! -f /etc/cron.d/kindle-display.migrated ]
   [ ! -d /home/kindledisplay/kindle-display-backup ]
+}
+
+@test "legacy update rollback restores 0.5.x setup on checksum failure" {
+  buildLegacyFixture
+  sudo sed -i "s/^SHA256=.*/SHA256=deadbeef/" /home/admin/config.scripts/bonus.kindle-display.sh
+  run /home/admin/config.scripts/bonus.kindle-display.sh update
+  [ "$status" -eq 1 ]
+  echo "$output" | grep -q "not matching SHA256 checksum"
+  assertLegacyRolledBack
+  [ "$(sudo systemctl is-active kindle-display.service)" = "active" ]
+}
+
+@test "legacy update rollback restores 0.5.x setup on npm failure" {
+  buildLegacyFixture
+  sudo mv /usr/bin/npm /usr/bin/npm.real
+  printf '#!/bin/bash\nexit 1\n' | sudo tee /usr/bin/npm
+  sudo chmod +x /usr/bin/npm
+  run /home/admin/config.scripts/bonus.kindle-display.sh update
+  [ "$status" -eq 1 ]
+  echo "$output" | grep -q "npm install did not run correctly"
+  assertLegacyRolledBack
+}
+
+@test "legacy update rollback restores 0.5.x setup on unit enable failure" {
+  buildLegacyFixture
+  # intercept sudo's systemctl (secure_path prefers /usr/local/sbin) so the
+  # enable step fails while everything else keeps working
+  printf '#!/bin/bash\nif [ "$1" = "enable" ]; then echo "enable refused"; exit 1; fi\nexec /usr/bin/systemctl "$@"\n' | sudo tee /usr/local/sbin/systemctl
+  sudo chmod +x /usr/local/sbin/systemctl
+  run /home/admin/config.scripts/bonus.kindle-display.sh update
+  [ "$status" -eq 1 ]
+  echo "$output" | grep -q "service enable failed"
+  assertLegacyRolledBack
+  sudo rm -f /usr/local/sbin/systemctl
+}
+
+@test "legacy update rollback restores 0.5.x setup on health check failure" {
+  buildLegacyFixture
+  sudo mv /usr/bin/npm /usr/bin/npm.real
+  printf '#!/bin/bash\nif [ "$1" = "start" ]; then exit 1; fi\nexec /usr/bin/npm.real "$@"\n' | sudo tee /usr/bin/npm
+  sudo chmod +x /usr/bin/npm
+  run /home/admin/config.scripts/bonus.kindle-display.sh update
+  [ "$status" -eq 1 ]
+  echo "$output" | grep -q "service failed to start"
+  assertLegacyRolledBack
 }
 
 @test "uninstall removes everything" {
@@ -229,23 +297,25 @@ teardown() {
   [ "$?" -eq 0 ]
 }
 
-@test "service start failure aborts with cleanup" {
-  # baseline install
+@test "1.x update rollback restarts prior units on health check failure" {
+  # baseline 1.x install: units already in place, no legacy artifacts
   run /home/admin/config.scripts/bonus.kindle-display.sh on
   [ "$status" -eq 0 ]
-  # simulate a broken npm start
   sudo mv /usr/bin/npm /usr/bin/npm.real
   printf '#!/bin/bash\nif [ "$1" = "start" ]; then exit 1; fi\nexec /usr/bin/npm.real "$@"\n' | sudo tee /usr/bin/npm
   sudo chmod +x /usr/bin/npm
-  # force the update flow with the failing start
   sudo sed -i 's/"version": ".*"/"version": "0.5.3"/' /home/kindledisplay/kindle-display/server/package.json
   run /home/admin/config.scripts/bonus.kindle-display.sh update
   [ "$status" -eq 1 ]
   echo "$output" | grep -q "failed to start"
-  [ "$?" -eq 0 ]
-  # units removed, conf off, backup kept for rollback
-  [ ! -f /etc/systemd/system/kindle-display-server.service ]
-  grep -q 'kindleDisplay=off' /mnt/hdd/app-data/raspiblitz.conf
+  # rolled back: units still installed, previous app tree restored in place,
+  # config restored from its backup, no rollback copy left behind
+  [ -f /etc/systemd/system/kindle-display-server.service ]
+  grep -q '"version": "0.5.3"' /home/kindledisplay/kindle-display/server/package.json
+  [ ! -d /home/kindledisplay/kindle-display-backup ]
+  grep -q '^DISPLAY_RATE1="USD"' /mnt/hdd/app-data/kindle-display/.env
+  [ ! -f /mnt/hdd/app-data/kindle-display/.env.backup ]
+  grep -q 'kindleDisplay=on' /mnt/hdd/app-data/raspiblitz.conf
   run /home/admin/config.scripts/bonus.kindle-display.sh off
   sudo rm -rf /home/kindledisplay
   sudo userdel -rf kindledisplay 2>/dev/null || true

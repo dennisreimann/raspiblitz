@@ -197,6 +197,42 @@ EOF
   sudo systemctl daemon-reload
 }
 
+# rolls a failed update back to the pre-update state: restores the previous
+# app directory and config file, removes the units this update installed
+# when the origin was a legacy 0.5.x setup (they would fight the legacy
+# service for the port), and brings either the legacy service/cron entry or
+# the prior 1.x units back up
+# usage: rollbackKindleDisplay <legacy 0|1>
+rollbackKindleDisplay() {
+  local legacy="$1"
+  if [ "$legacy" = "1" ]; then
+    sudo systemctl stop kindle-display-server.service kindle-display-update.timer 2>/dev/null
+    sudo systemctl disable kindle-display-server.service kindle-display-update.timer 2>/dev/null
+    sudo rm -f /etc/systemd/system/kindle-display-server.service /etc/systemd/system/kindle-display-update.service /etc/systemd/system/kindle-display-update.timer
+    sudo systemctl daemon-reload
+  fi
+  if [ -d "$HOME_DIR/kindle-display-backup" ]; then
+    sudo rm -rf $HOME_DIR/kindle-display
+    sudo mv $HOME_DIR/kindle-display-backup $HOME_DIR/kindle-display
+  fi
+  if [ -f "${CONFIG_FILE}.backup" ]; then
+    sudo mv ${CONFIG_FILE}.backup $CONFIG_FILE
+    sudo chown $USERNAME:$USERNAME $CONFIG_FILE
+    sudo -u $USERNAME ln -sfn $CONFIG_FILE $APP_SERVER_DIR/.env
+  fi
+  if [ "$legacy" = "1" ]; then
+    # bring the legacy service and cron entry back
+    if [ -f /etc/cron.d/kindle-display.migrated ]; then
+      sudo mv /etc/cron.d/kindle-display.migrated /etc/cron.d/kindle-display
+    fi
+    sudo systemctl start kindle-display.service 2>/dev/null
+  else
+    # 1.x origin: the units were replaced in place - start them again
+    sudo systemctl start kindle-display-server.service 2>/dev/null
+    sudo systemctl start kindle-display-update.timer 2>/dev/null
+  fi
+}
+
 # polls whether the kindle-display server service is failing after start
 # (unit uses Restart=on-failure with a burst limit of 2 restarts in 600s)
 # usage: systemdPollServerHealth (returns 0 only when the unit is active;
@@ -320,6 +356,13 @@ if [ "$1" = "update" ]; then
       exit 0
     fi
 
+    # a legacy 0.5.x installation carries kindle-display.service and/or the
+    # cron entry; remember it so failures can roll back to it
+    legacyUpdate=""
+    if [ -f /etc/systemd/system/kindle-display.service ] || [ -f /etc/cron.d/kindle-display ]; then
+      legacyUpdate=1
+    fi
+
     # neutralize the legacy 0.5.x setup (single service + cron entry), if
     # present: stop the service, park the cron file so it cannot fire
     # mid-update; both are retired for good only after the new units verify
@@ -333,6 +376,7 @@ if [ "$1" = "update" ]; then
     sudo -u $USERNAME wget https://github.com/dennisreimann/kindle-display/archive/v$APP_VERSION.tar.gz
     if ! verifyKindleTarball "v$APP_VERSION.tar.gz"; then
       echo "# FAIL # Downloaded kindle-display tarball not matching SHA256 checksum: ${SHA256}"
+      rollbackKindleDisplay "$legacyUpdate"
       exit 1
     fi
     sudo -u $USERNAME tar -xzf v$APP_VERSION.tar.gz kindle-display-$APP_VERSION/server
@@ -343,6 +387,7 @@ if [ "$1" = "update" ]; then
     sudo -u $USERNAME npm install
     if ! [ $? -eq 0 ]; then
         echo "FAIL - npm install did not run correctly, aborting"
+        rollbackKindleDisplay "$legacyUpdate"
         exit 1
     fi
 
@@ -357,7 +402,7 @@ if [ "$1" = "update" ]; then
     sudo -u $USERNAME cp $CONFIG_FILE ${CONFIG_FILE}.backup 2>/dev/null
     configFile=/home/admin/kindle-display.env
     touch $configFile
-    sudo chmod 600 $configFile || exit 1
+    sudo chmod 600 $configFile || { rollbackKindleDisplay "$legacyUpdate"; exit 1; }
     kindleDisplayEnv "$rate1" "$rate2" "$theme" > $configFile
     sudo mv $configFile $CONFIG_FILE
     sudo chown $USERNAME:$USERNAME $CONFIG_FILE
@@ -374,7 +419,7 @@ if [ "$1" = "update" ]; then
     echo "# enable kindle-display services"
     if ! sudo systemctl enable kindle-display-server.service || ! sudo systemctl enable kindle-display-update.timer; then
       echo "# FAIL # kindle-display service enable failed"
-      cleanupKindleDisplayServices
+      rollbackKindleDisplay "$legacyUpdate"
       exit 1
     fi
 
@@ -382,7 +427,7 @@ if [ "$1" = "update" ]; then
     sudo systemctl start kindle-display-update.timer
     if ! systemdPollServerHealth; then
       echo "# FAIL # kindle-display service failed to start"
-      cleanupKindleDisplayServices
+      rollbackKindleDisplay "$legacyUpdate"
       exit 1
     fi
 
