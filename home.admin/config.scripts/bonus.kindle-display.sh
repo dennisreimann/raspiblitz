@@ -140,9 +140,67 @@ cleanupKindleDisplayServices() {
   /home/admin/config.scripts/blitz.conf.sh set kindleDisplay "off" 2>/dev/null
 }
 
+# renders the kindle-display systemd unit files
+# usage: installKindleDisplayServices
+installKindleDisplayServices() {
+  cat > /home/admin/kindle-display-server.service <<EOF
+[Unit]
+Description=Kindle Display Server
+Wants=${network}d.service
+After=${network}d.service
+
+[Service]
+WorkingDirectory=${APP_SERVER_DIR}
+ExecStart=/usr/bin/npm start
+User=$USERNAME
+
+# Restart on failure but no more than 2 time every 10 minutes (600 seconds). Otherwise stop
+Restart=on-failure
+StartLimitIntervalSec=600
+StartLimitBurst=2
+
+# Hardening measures
+PrivateTmp=true
+ProtectSystem=full
+NoNewPrivileges=true
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat > /home/admin/kindle-display-update.service <<EOF
+[Unit]
+Description=Kindle Display Update
+After=kindle-display-server.service
+Requires=kindle-display-server.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=${APP_SERVER_DIR}
+User=$USERNAME
+ExecStart=${CRON_FILE}
+EOF
+  cat > /home/admin/kindle-display-update.timer <<EOF
+[Unit]
+Description=Kindle Display Update Timer
+
+[Timer]
+OnCalendar=*:0/2
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  sudo mv /home/admin/kindle-display-server.service /etc/systemd/system/kindle-display-server.service
+  sudo mv /home/admin/kindle-display-update.service /etc/systemd/system/kindle-display-update.service
+  sudo mv /home/admin/kindle-display-update.timer /etc/systemd/system/kindle-display-update.timer
+  sudo systemctl daemon-reload
+}
+
 # polls whether the kindle-display server service is failing after start
 # (unit uses Restart=on-failure with a burst limit of 2 restarts in 600s)
-# usage: systemdPollServerHealth (returns 0 when not failed)
+# usage: systemdPollServerHealth (returns 0 only when the unit is active;
+# returns 1 when it failed or never became active during the window)
 systemdPollServerHealth() {
   local i
   for i in $(seq 1 10); do
@@ -154,6 +212,7 @@ systemdPollServerHealth() {
     fi
     sleep 2
   done
+  return 1
 }
 
 # switch on
@@ -214,57 +273,7 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
 
     # install services
     echo "# prepare kindle-display services"
-    cat > /home/admin/kindle-display-server.service <<EOF
-[Unit]
-Description=Kindle Display Server
-Wants=${network}d.service
-After=${network}d.service
-
-[Service]
-WorkingDirectory=${APP_SERVER_DIR}
-ExecStart=/usr/bin/npm start
-User=$USERNAME
-
-# Restart on failure but no more than 2 time every 10 minutes (600 seconds). Otherwise stop
-Restart=on-failure
-StartLimitIntervalSec=600
-StartLimitBurst=2
-
-# Hardening measures
-PrivateTmp=true
-ProtectSystem=full
-NoNewPrivileges=true
-PrivateDevices=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    cat > /home/admin/kindle-display-update.service <<EOF
-[Unit]
-Description=Kindle Display Update
-After=kindle-display-server.service
-Requires=kindle-display-server.service
-
-[Service]
-Type=oneshot
-WorkingDirectory=${APP_SERVER_DIR}
-User=$USERNAME
-ExecStart=${CRON_FILE}
-EOF
-    cat > /home/admin/kindle-display-update.timer <<EOF
-[Unit]
-Description=Kindle Display Update Timer
-
-[Timer]
-OnCalendar=*:0/2
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
-    sudo mv /home/admin/kindle-display-server.service /etc/systemd/system/kindle-display-server.service
-    sudo mv /home/admin/kindle-display-update.service /etc/systemd/system/kindle-display-update.service
-    sudo mv /home/admin/kindle-display-update.timer /etc/systemd/system/kindle-display-update.timer
+    installKindleDisplayServices
 
     echo "# enable kindle-display services"
     if ! sudo systemctl enable kindle-display-server.service || ! sudo systemctl enable kindle-display-update.timer; then
@@ -311,6 +320,14 @@ if [ "$1" = "update" ]; then
       exit 0
     fi
 
+    # neutralize the legacy 0.5.x setup (single service + cron entry), if
+    # present: stop the service, park the cron file so it cannot fire
+    # mid-update; both are retired for good only after the new units verify
+    sudo systemctl stop kindle-display.service 2>/dev/null
+    if [ -f /etc/cron.d/kindle-display ]; then
+      sudo mv /etc/cron.d/kindle-display /etc/cron.d/kindle-display.migrated
+    fi
+
     sudo systemctl stop kindle-display-server.service
     sudo systemctl stop kindle-display-update.timer
     sudo -u $USERNAME wget https://github.com/dennisreimann/kindle-display/archive/v$APP_VERSION.tar.gz
@@ -348,6 +365,19 @@ if [ "$1" = "update" ]; then
     # link config to app
     sudo -u $USERNAME ln -s $CONFIG_FILE $APP_SERVER_DIR/.env
     cd -
+
+    # install and enable the new service units before anything else runs on
+    # them: a 0.5.x installation has none, it used kindle-display.service
+    # plus /etc/cron.d/kindle-display
+    echo "# prepare kindle-display services"
+    installKindleDisplayServices
+    echo "# enable kindle-display services"
+    if ! sudo systemctl enable kindle-display-server.service || ! sudo systemctl enable kindle-display-update.timer; then
+      echo "# FAIL # kindle-display service enable failed"
+      cleanupKindleDisplayServices
+      exit 1
+    fi
+
     sudo systemctl start kindle-display-server.service
     sudo systemctl start kindle-display-update.timer
     if ! systemdPollServerHealth; then
@@ -355,6 +385,13 @@ if [ "$1" = "update" ]; then
       cleanupKindleDisplayServices
       exit 1
     fi
+
+    # the new units are installed, enabled and verified: retire the legacy
+    # 0.5.x setup for good, then drop the rollback copy
+    sudo systemctl disable kindle-display.service 2>/dev/null
+    sudo rm -f /etc/systemd/system/kindle-display.service
+    sudo rm -f /etc/cron.d/kindle-display.migrated
+    sudo systemctl daemon-reload
     sudo -u $USERNAME rm -rf kindle-display-backup
 
     echo "*** KINDLE-DISPLAY UPDATED to $APP_VERSION ***"

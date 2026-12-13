@@ -176,6 +176,38 @@ teardown() {
   grep -q '^DISPLAY_FORCE_TOR=false' /mnt/hdd/app-data/kindle-display/.env
 }
 
+@test "upgrade from a legacy 0.5.3 setup installs and verifies the new units" {
+  # build the 1.4.0 app tree, then downgrade the systemd setup to a real
+  # 0.5.x state: single kindle-display.service + /etc/cron.d/kindle-display,
+  # no kindle-display-server/update units at all
+  run /home/admin/config.scripts/bonus.kindle-display.sh off
+  run /home/admin/config.scripts/bonus.kindle-display.sh on
+  [ "$status" -eq 0 ]
+  sudo systemctl stop kindle-display-server.service kindle-display-update.timer
+  sudo systemctl disable kindle-display-server.service kindle-display-update.timer
+  sudo rm -f /etc/systemd/system/kindle-display-server.service /etc/systemd/system/kindle-display-update.service /etc/systemd/system/kindle-display-update.timer
+  sudo systemctl daemon-reload
+  sudo sh -c 'printf "[Unit]\nDescription=Kindle Display legacy\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n" > /etc/systemd/system/kindle-display.service'
+  sudo sh -c 'printf "*/5 * * * * kindledisplay /home/kindledisplay/kindle-display/server/cron.sh\n" > /etc/cron.d/kindle-display'
+  sudo sed -i 's/"version": ".*"/"version": "0.5.3"/' /home/kindledisplay/kindle-display/server/package.json
+
+  run /home/admin/config.scripts/bonus.kindle-display.sh update
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -q "UPDATED"
+  [ "$?" -eq 0 ]
+  # new units exist, are enabled and the server is active
+  [ -f /etc/systemd/system/kindle-display-server.service ]
+  [ -f /etc/systemd/system/kindle-display-update.service ]
+  [ -f /etc/systemd/system/kindle-display-update.timer ]
+  [ "$(sudo systemctl is-active kindle-display-server.service)" = "active" ]
+  [ "$(sudo systemctl is-enabled kindle-display-update.timer)" = "enabled" ]
+  # legacy artifacts retired only after the verified success
+  [ ! -f /etc/systemd/system/kindle-display.service ]
+  [ ! -f /etc/cron.d/kindle-display ]
+  [ ! -f /etc/cron.d/kindle-display.migrated ]
+  [ ! -d /home/kindledisplay/kindle-display-backup ]
+}
+
 @test "uninstall removes everything" {
   run /home/admin/config.scripts/bonus.kindle-display.sh off
   [ "$status" -eq 0 ]
@@ -217,6 +249,27 @@ teardown() {
   run /home/admin/config.scripts/bonus.kindle-display.sh off
   sudo rm -rf /home/kindledisplay
   sudo userdel -rf kindledisplay 2>/dev/null || true
+}
+
+@test "health poll fails when the unit is missing" {
+  sudo systemctl stop kindle-display-server.service 2>/dev/null || true
+  sudo rm -f /etc/systemd/system/kindle-display-server.service
+  sudo systemctl daemon-reload
+  run sudo bash -c 'eval "$(sed -n "/^systemdPollServerHealth() {/,/^}/p" /home/admin/config.scripts/bonus.kindle-display.sh)"; systemdPollServerHealth'
+  [ "$status" -eq 1 ]
+}
+
+@test "health poll fails when the unit never becomes active" {
+  # a oneshot unit stays "activating" while ExecStart runs: the poll must
+  # give up after its 20-second window instead of falling through to success
+  sudo sh -c 'printf "[Unit]\nDescription=Kindle Display Server\n\n[Service]\nType=oneshot\nExecStart=/bin/sleep 600\n" > /etc/systemd/system/kindle-display-server.service'
+  sudo systemctl daemon-reload
+  sudo systemctl start kindle-display-server.service
+  run sudo bash -c 'eval "$(sed -n "/^systemdPollServerHealth() {/,/^}/p" /home/admin/config.scripts/bonus.kindle-display.sh)"; systemdPollServerHealth'
+  [ "$status" -eq 1 ]
+  sudo systemctl stop kindle-display-server.service
+  sudo rm -f /etc/systemd/system/kindle-display-server.service
+  sudo systemctl daemon-reload
 }
 
 @test "Testbed cleanup" {
