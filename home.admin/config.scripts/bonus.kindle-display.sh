@@ -321,9 +321,9 @@ if [ "$1" = "1" ] || [ "$1" = "on" ]; then
     # https://github.com/raspiblitz/raspiblitz/issues/1375
     if [ "${state}" == "ready" ]; then
       echo "# starting kindle-display service"
-      sudo systemctl start kindle-display-server.service
-      sudo systemctl start kindle-display-update.timer
-      if ! systemdPollServerHealth; then
+      sudo systemctl start kindle-display-server.service || { echo "# FAIL # kindle-display server failed to start"; cleanupKindleDisplayServices; exit 1; }
+      sudo systemctl start kindle-display-update.timer || { echo "# FAIL # kindle-display timer failed to start"; cleanupKindleDisplayServices; exit 1; }
+      if ! systemdPollServerHealth || [ "$(sudo systemctl is-active kindle-display-update.timer 2>/dev/null)" != "active" ]; then
         echo "# FAIL # kindle-display service failed to start"
         cleanupKindleDisplayServices
         exit 1
@@ -423,9 +423,9 @@ if [ "$1" = "update" ]; then
       exit 1
     fi
 
-    sudo systemctl start kindle-display-server.service
-    sudo systemctl start kindle-display-update.timer
-    if ! systemdPollServerHealth; then
+    sudo systemctl start kindle-display-server.service || { echo "# FAIL # kindle-display server failed to start"; rollbackKindleDisplay "$legacyUpdate"; exit 1; }
+    sudo systemctl start kindle-display-update.timer || { echo "# FAIL # kindle-display timer failed to start"; rollbackKindleDisplay "$legacyUpdate"; exit 1; }
+    if ! systemdPollServerHealth || [ "$(sudo systemctl is-active kindle-display-update.timer 2>/dev/null)" != "active" ]; then
       echo "# FAIL # kindle-display service failed to start"
       rollbackKindleDisplay "$legacyUpdate"
       exit 1

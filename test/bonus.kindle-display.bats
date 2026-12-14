@@ -16,7 +16,7 @@ teardown() {
     sudo sed -i "s/^SHA256=.*/SHA256=8e6f22f6a8728172703502cd7b1b078c4ae388c9b222347167467dbb02da4647/" /home/admin/config.scripts/bonus.kindle-display.sh
   fi
   sudo sh -c 'rm -f /home/kindledisplay/v*.tar.gz'
-  # the enable-failure simulation leaves a systemctl wrapper behind on abort
+  # the enable/timer-failure simulations leave a systemctl wrapper behind on abort
   sudo rm -f /usr/local/sbin/systemctl
 }
 
@@ -276,6 +276,19 @@ assertLegacyRolledBack() {
   assertLegacyRolledBack
 }
 
+@test "legacy update rollback restores 0.5.x setup on timer start failure" {
+  buildLegacyFixture
+  # intercept sudo's systemctl: pretend the timer cannot start
+  printf '#!/bin/bash\nif [ "$1 $2" = "start kindle-display-update.timer" ]; then echo "timer start refused"; exit 1; fi\nexec /usr/bin/systemctl "$@"\n' | sudo tee /usr/local/sbin/systemctl
+  sudo chmod +x /usr/local/sbin/systemctl
+  run /home/admin/config.scripts/bonus.kindle-display.sh update
+  [ "$status" -eq 1 ]
+  echo "$output" | grep -q "timer failed to start"
+  assertLegacyRolledBack
+  [ "$(sudo systemctl is-active kindle-display.service)" = "active" ]
+  sudo rm -f /usr/local/sbin/systemctl
+}
+
 @test "uninstall removes everything" {
   run /home/admin/config.scripts/bonus.kindle-display.sh off
   [ "$status" -eq 0 ]
@@ -297,13 +310,14 @@ assertLegacyRolledBack() {
   [ "$?" -eq 0 ]
 }
 
-@test "1.x update rollback restarts prior units on health check failure" {
+@test "1.x update rollback restarts prior units on timer never activating" {
   # baseline 1.x install: units already in place, no legacy artifacts
   run /home/admin/config.scripts/bonus.kindle-display.sh on
   [ "$status" -eq 0 ]
-  sudo mv /usr/bin/npm /usr/bin/npm.real
-  printf '#!/bin/bash\nif [ "$1" = "start" ]; then exit 1; fi\nexec /usr/bin/npm.real "$@"\n' | sudo tee /usr/bin/npm
-  sudo chmod +x /usr/bin/npm
+  # intercept sudo's systemctl: the timer start "succeeds" but the timer
+  # never reports active
+  printf '#!/bin/bash\nif [ "$1 $2" = "start kindle-display-update.timer" ]; then exit 0; fi\nif [ "$1 $2" = "is-active kindle-display-update.timer" ]; then echo inactive; exit 3; fi\nexec /usr/bin/systemctl "$@"\n' | sudo tee /usr/local/sbin/systemctl
+  sudo chmod +x /usr/local/sbin/systemctl
   sudo sed -i 's/"version": ".*"/"version": "0.5.3"/' /home/kindledisplay/kindle-display/server/package.json
   run /home/admin/config.scripts/bonus.kindle-display.sh update
   [ "$status" -eq 1 ]
@@ -316,6 +330,7 @@ assertLegacyRolledBack() {
   grep -q '^DISPLAY_RATE1="USD"' /mnt/hdd/app-data/kindle-display/.env
   [ ! -f /mnt/hdd/app-data/kindle-display/.env.backup ]
   grep -q 'kindleDisplay=on' /mnt/hdd/app-data/raspiblitz.conf
+  sudo rm -f /usr/local/sbin/systemctl
   run /home/admin/config.scripts/bonus.kindle-display.sh off
   sudo rm -rf /home/kindledisplay
   sudo userdel -rf kindledisplay 2>/dev/null || true
